@@ -26,15 +26,18 @@
 import argparse
 import datetime as dt
 import glob
+import io
 import json
 import os
 import re
 import shutil
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import unicodedata
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 开发目录 = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -179,11 +182,22 @@ def 汇总(编号, 开始, 标题, 轮, 调用, 输出, 自动加载, 读, 缓�
 
 
 def 逐行(f):
-    for l in open(f, encoding="utf-8"):
-        try:
-            yield json.loads(l)
-        except ValueError:
-            pass
+    """逐行读 JSON。Codex 会把旧记录压缩成 .jsonl.zst，用系统的 zstd 命令解开读，不改原文件。"""
+    if f.endswith(".zst"):
+        进程 = subprocess.Popen(["zstd", "-dcq", f], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        行们 = io.TextIOWrapper(进程.stdout, encoding="utf-8", errors="replace")
+    else:
+        进程, 行们 = None, open(f, encoding="utf-8")
+    try:
+        for l in 行们:
+            try:
+                yield json.loads(l)
+            except ValueError:
+                pass
+    finally:
+        行们.close()
+        if 进程:
+            进程.wait()
 
 
 # ---------- 第二层：各 Agent 的适配器 ----------
@@ -244,20 +258,84 @@ def claude_分析(f, 项目, 模式):
                     continue
                 for 名 in set(模式.findall(文本)):
                     读.append((max(轮, 1), 名))
-    return 汇总(os.path.basename(f)[:8], 开始, 标题, 轮, 调用, 输出, 自动加载, 读, 缓存读, 缓存写, 轮次, 结束)
+    结果 = 汇总(os.path.basename(f)[:8], 开始, 标题, 轮, 调用, 输出, 自动加载, 读, 缓存读, 缓存写, 轮次, 结束)
+    子 = sorted(glob.glob(os.path.join(glob.escape(f[:-len(".jsonl")]), "subagents", "**", "*.jsonl"), recursive=True))
+    用量 = {}
+    for x in 子:
+        for o in 逐行(x):
+            m = o.get("message") or {}
+            if o.get("type") == "assistant" and m.get("usage"):
+                u = m["usage"]
+                用量.setdefault((x, m.get("id")), u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0))
+    结果["子任务数"] = len(子)
+    结果["子任务累计输入"] = sum(用量.values())
+    return 结果
 
 
-def codex_找(项目):
-    结果 = []
-    for f in glob.glob(os.path.expanduser("~/.codex/sessions/**/*.jsonl"), recursive=True):
-        for i, o in enumerate(逐行(f)):
+_codex索引 = None
+
+
+def codex_索引():
+    """[(文件, cwd, 对话ID, 类别, 父对话ID)]，类别：主 / 子 / 审查（Codex 自动开的权限审查）。
+    只看每个文件的第一条 session_meta：子 Agent 的文件里后面还抄着父对话的那条。"""
+    global _codex索引
+    if _codex索引 is not None:
+        return _codex索引
+    文件们 = {}
+    for 夹 in ("sessions", "archived_sessions"):  # 归档的对话也是真实用量
+        for 尾 in (".jsonl", ".jsonl.zst"):
+            for f in glob.glob(os.path.expanduser(f"~/.codex/{夹}/**/*{尾}"), recursive=True):
+                文件们.setdefault(os.path.basename(f)[:-len(尾)], f)  # 同一份压缩前后都在时只算一次
+    if not shutil.which("zstd"):
+        压缩 = [k for k, f in 文件们.items() if f.endswith(".zst")]
+        if 压缩:
+            print(f"注意：{len(压缩)} 份 Codex 旧记录是压缩的，本机没有 zstd 命令，没有统计", file=sys.stderr)
+        for k in 压缩:
+            del 文件们[k]
+
+    def 读开头(f):
+        行 = 逐行(f)
+        for i, o in enumerate(行):
             if i > 5:
                 break
             if o.get("type") == "session_meta":
-                if nfc((o.get("payload") or {}).get("cwd", "")).rstrip("/") == 项目:
-                    结果.append(f)
-                break
+                p = o.get("payload") or {}
+                源 = p.get("source")
+                子 = 源.get("subagent") if isinstance(源, dict) else None
+                派 = 子.get("thread_spawn") if isinstance(子, dict) else None
+                类别 = "主" if not 子 else ("审查" if isinstance(子, dict) and 子.get("other") == "guardian" else "子")
+                父 = p.get("parent_thread_id") or (派 or {}).get("parent_thread_id") or ""
+                行.close()
+                return f, nfc(p.get("cwd") or "").rstrip("/"), p.get("id"), 类别, 父
+        行.close()
+        return None
+
+    with ThreadPoolExecutor(4) as 池:
+        _codex索引 = [x for x in 池.map(读开头, 文件们.values()) if x]
+    return _codex索引
+
+
+def codex_编号(f):
+    """文件名末尾是对话 ID，取前 8 位以外还要能区分同一时刻开的对话，所以取最后 8 位。"""
+    return re.sub(r"\.jsonl(\.zst)?$", "", os.path.basename(f))[-8:]
+
+
+def codex_子文件(f):
+    """这个对话派出去的子 Agent 的记录文件（子 Agent 再派的也算），不含自动审查。"""
+    索引 = codex_索引()
+    待查 = [i for 文件, _, i, _, _ in 索引 if 文件 == f]
+    结果 = []
+    while 待查:
+        父 = 待查.pop()
+        for 文件, _, i, 类别, p in 索引:
+            if 类别 == "子" and p == 父 and 文件 not in 结果:
+                结果.append(文件)
+                待查.append(i)
     return 结果
+
+
+def codex_找(项目):
+    return [f for f, cwd, _, 类别, _ in codex_索引() if 类别 == "主" and cwd == 项目]
 
 
 def codex_分析(f, 项目, 模式):
@@ -290,7 +368,12 @@ def codex_分析(f, 项目, 模式):
             if 读命令.search(文本):
                 for 名 in set(模式.findall(文本.replace("\\", ""))):
                     读.append((max(轮, 1), 名))
-    return 汇总(os.path.basename(f)[-44:-36], 开始, 标题, 轮, 调用, 输出, 自动加载, 读, 缓存读, 0, 轮次, 结束)
+    结果 = 汇总(codex_编号(f), 开始, 标题, 轮, 调用, 输出, 自动加载, 读, 缓存读, 0, 轮次, 结束)
+    子 = codex_子文件(f)
+    结果["子任务数"] = len(子)
+    结果["子任务累计输入"] = sum(((o.get("payload") or {}).get("usage") or {}).get("input_tokens", 0)
+                          for x in 子 for o in 逐行(x) if o.get("type") == "token_usage_record")
+    return 结果
 
 
 AGY = os.path.expanduser("~/.gemini/antigravity")
@@ -466,11 +549,11 @@ def main():
         对话 = [x for v in 全部.values() for x in v]
         最长 = max(对话, key=lambda x: x["累计输入"], default=None)
         总表.append((os.path.basename(项目), 成本, {k: len(v) for k, v in 全部.items()},
-                    sum(x["累计输入"] for x in 对话), 最长))
+                    sum(x["累计输入"] + x.get("子任务累计输入", 0) for x in 对话), 最长))
 
     if len(项目们) > 1:
         print(f"\n{'=' * 70}\n总表{'（' + a.自 + ' 以后还在用的对话）' if a.自 else ''}")
-        print(f"{'项目':24} {'版本':7} {'开工必读':>8} {'完成记录':>6} {'问题':>4}  对话数（Claude/Codex/Antigravity）  累计输入      最费的对话")
+        print(f"{'项目':24} {'版本':7} {'开工必读':>8} {'完成记录':>6} {'问题':>4}  对话数（Claude/Codex/Antigravity）  累计输入（含子任务）  最费的对话")
         for 名, 成本, 数, 输入, 最长 in 总表:
             最长说明 = f"{最长['累计输入']:,}，{最长['轮数']} 轮，拖了 {最长['持续天数']} 天" if 最长 else "-"
             print(f"{名[:24]:24} {成本['版本'] or '-':7} {成本['开工必读合计']:>8} {成本['完成记录行数'] if 成本['完成记录行数'] is not None else '-':>6} {len(成本['问题']):>4}  "

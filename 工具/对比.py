@@ -120,21 +120,31 @@ def claude_调用(f, 项目):
 def codex_调用(f, 项目):
     标题 = None
     用户, 调用 = [], []
-    for o in 监测.逐行(f):
-        t, p = o.get("type"), o.get("payload") or {}
-        if t == "event_msg" and p.get("type") == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
-            用户.append(解析时间(o.get("timestamp")))
-            if 标题 is None:
-                文 = "".join(x.get("text", "") for x in p["item"].get("content", []) if isinstance(x, dict))
-                标题 = 文.strip().splitlines()[0][:30] if 文.strip() else None
-        if t == "token_usage_record":
-            u = p.get("usage") or {}
-            调用.append({"t": 解析时间(o.get("timestamp")), "ctx": u.get("input_tokens", 0),
-                       "uncached": u.get("input_tokens", 0) - u.get("cached_input_tokens", 0),
-                       "cache_read": u.get("cached_input_tokens", 0), "output": u.get("output_tokens", 0),
-                       "sub": 0, "tools": None})
-        if t == "response_item" and p.get("type") in ("function_call", "custom_tool_call") and 调用:
-            调用[-1]["tools"] = (调用[-1]["tools"] or 0) + 1
+
+    def 读(文件, 子):
+        nonlocal 标题
+        本文件 = []
+        for o in 监测.逐行(文件):
+            t, p = o.get("type"), o.get("payload") or {}
+            if not 子 and t == "event_msg" and p.get("type") == "item_completed" and (p.get("item") or {}).get("type") == "UserMessage":
+                用户.append(解析时间(o.get("timestamp")))
+                if 标题 is None:
+                    文 = "".join(x.get("text", "") for x in p["item"].get("content", []) if isinstance(x, dict))
+                    标题 = 文.strip().splitlines()[0][:30] if 文.strip() else None
+            if t == "token_usage_record":
+                u = p.get("usage") or {}
+                本文件.append({"t": 解析时间(o.get("timestamp")), "ctx": u.get("input_tokens", 0),
+                            "uncached": u.get("input_tokens", 0) - u.get("cached_input_tokens", 0),
+                            "cache_read": u.get("cached_input_tokens", 0), "output": u.get("output_tokens", 0),
+                            "sub": 1 if 子 else 0, "tools": None})
+            if t == "response_item" and p.get("type") in ("function_call", "custom_tool_call") and 本文件:
+                本文件[-1]["tools"] = (本文件[-1]["tools"] or 0) + 1
+        调用.extend(本文件)
+
+    读(f, False)
+    for x in 监测.codex_子文件(f):
+        读(x, True)
+    调用.sort(key=lambda x: x["t"] or dt.datetime.min.replace(tzinfo=dt.timezone.utc))
     return 标题, [x for x in 用户 if x], 调用
 
 
@@ -202,7 +212,7 @@ def 导出(a):
                 标题, 用户, 调用 = 取(f, 项目)
                 conv = os.path.basename(f)[:8] if agent != "Antigravity" else f.split(os.sep + "brain" + os.sep, 1)[1][:8]
                 if agent == "Codex":
-                    conv = os.path.basename(f)[-44:-36]
+                    conv = 监测.codex_编号(f)
                 用户.sort()
                 窗内 = [c for c in 调用 if c["t"] and 从 <= c["t"] < 到]
                 if not 窗内:
@@ -327,6 +337,7 @@ def 口径说明():
         "重活轮": f"一句话触发 {重活门槛} 次以上调用（含子 Agent）的轮次",
         "重活轮主对话峰值上下文中位数": "重活轮里主对话上下文最大到多少；重活派出去以后这个数应该明显变小",
         "隔6小时以上回到旧对话": f"同一个对话里两句话隔了 {隔很久} 小时以上；缓存已失效，第一次调用要按全价重读历史",
+        "子Agent": "算进派活的那个对话；Codex 自动开的权限审查不是派出去的活，不计入",
         "窗口": "只算调用时间落在窗口里的部分；对话开得早、窗口里还在用的，也按时间切开",
     }
 
